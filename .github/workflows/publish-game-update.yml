@@ -1,0 +1,48 @@
+name: Publish game update
+on:
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: Draft release tag (for example v1.0.7)
+        required: true
+        type: string
+permissions:
+  contents: write
+concurrency:
+  group: publish-game-update
+  cancel-in-progress: false
+jobs:
+  publish:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    env:
+      GH_TOKEN: ${{ github.token }}
+      RELEASE_TAG: ${{ inputs.tag }}
+    steps:
+      - name: Validate EXE, attach manifest and publish
+        shell: bash
+        run: |
+          set -euo pipefail
+          [[ "$RELEASE_TAG" =~ ^v[0-9]+[.][0-9]+[.][0-9]+$ ]]
+          repo="$GITHUB_REPOSITORY"
+          tag="$RELEASE_TAG"
+          release=$(gh api --paginate --slurp "repos/$repo/releases?per_page=100" |
+            jq -ce --arg tag "$tag" '[.[][] | select(.tag_name == $tag)] | if length == 1 and .[0].draft and (.[0].prerelease | not) then .[0] else error("Expected one stable draft for the selected tag") end')
+          release_id=$(jq -er '.id' <<< "$release")
+          asset_id=$(jq -er '.assets | map(select(.name == "Huts_to_Havens.exe" and .state == "uploaded")) | if length == 1 then .[0].id else error("Attach Huts_to_Havens.exe to the draft") end' <<< "$release")
+          gh api -H 'Accept: application/octet-stream' "repos/$repo/releases/assets/$asset_id" > Huts_to_Havens.exe
+          size=$(stat -c %s Huts_to_Havens.exe)
+          [[ "$size" -eq $(jq -er --argjson id "$asset_id" '.assets[] | select(.id == $id) | .size' <<< "$release") ]]
+          [[ "$size" -gt 0 && "$size" -le 536870912 && $(head -c 2 Huts_to_Havens.exe) == MZ ]]
+          hash=$(sha256sum Huts_to_Havens.exe | cut -d ' ' -f 1)
+          jq -n --arg tag "$tag" --arg url "https://github.com/$repo/releases/download/$tag/Huts_to_Havens.exe" \
+            --argjson size "$size" --arg digest "sha256:$hash" \
+            '{tag_name:$tag,draft:false,prerelease:false,assets:[{name:"Huts_to_Havens.exe",size:$size,browser_download_url:$url,digest:$digest}]}' > update.json
+          old_manifest=$(jq -r '.assets[] | select(.name == "update.json") | .id' <<< "$release")
+          if [[ -n "$old_manifest" ]]; then
+            gh api -X DELETE "repos/$repo/releases/assets/$old_manifest"
+          fi
+          gh api --method POST -H 'Content-Type: application/json' --input update.json \
+            "https://uploads.github.com/repos/$repo/releases/$release_id/assets?name=update.json" |
+            jq -e '.state == "uploaded"' > /dev/null
+          gh api -X PATCH "repos/$repo/releases/$release_id" -F draft=false -f make_latest=true --jq .html_url
